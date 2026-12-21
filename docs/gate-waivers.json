@@ -1,0 +1,14 @@
+{
+  "waivers": [],
+  "resolved": [
+    {
+      "gate": "edges",
+      "rules": [
+        "EC-01"
+      ],
+      "status": "resolved-by-gate-fix",
+      "resolved_at": "2026-11-12T02:46:01+08:00",
+      "evidence": "插件 0.1.1：Path / name 与 # 注释/字符串不再触发 EC-01；changed 门账全绿"
+    }
+  ]
+}

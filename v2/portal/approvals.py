@@ -1,0 +1,383 @@
+"""Client Portal 审批：AC 单签 + Go-Live 串行双签（TASK-063，file-first，append-only）。
+
+使用说明（TASK-069 起：客户提交“自己审阅过的快照 SHA”，服务端只验、不代换；
+TASK-071 起：唯一“当前版本” = FDE 显式发布的版本，批准流程从不发布 / 封存）：
+    publish_release(data_dir, "e1", published_by="fde@corp.com")   # 只有 FDE 发布入口会调
+    sha = current_snapshot_sha(data_dir, "e1")                 # 客户 GET 时看到的已发布版本
+    approve_ac(data_dir, engagement_id="e1", ac_id="AC-1", actor_email="a@c.com",
+               actor_role="client_approver", snapshot_sha256=sha)
+
+    otp = request_go_live_otp(data_dir, engagement_id="e1", email="biz@c.com",
+                              snapshot_sha256=sha, step="business")
+    approve_go_live(data_dir, engagement_id="e1", actor_email="biz@c.com",
+                    actor_role="client_approver", approval_role="business",
+                    snapshot_sha256=sha, otp_challenge_id=otp.challenge_id, otp_code=otp.code)
+    # 再由另一邮箱以 approval_role="risk" 走同样流程
+    go_live_status(data_dir, engagement_id="e1", snapshot_sha256=sha)
+
+规则要点：
+- 每个决定一条记录：<data_dir>/fde/engagements/<id>/portal/approvals/<approval_id>.json，从不改旧记录；
+  状态一律由 list_approvals 归并推导。旧快照的记录保留不删。
+- 必须针对“当前已发布快照”提交，否则 SnapshotStale（无发布 / 缺失 / 格式错 / 不一致，均不写盘）；
+  已发布快照文件损坏 → SnapshotError("corrupt")。批准**不**调用 publish_release / seal_snapshot，
+  不改发布指针 ⇒ 批准不会让自己所在版本失效（TASK-071）。
+- Go-Live：先 business 后 risk；每步一票；两步必须不同邮箱；任一拒绝即终止；
+  批准需邮箱 OTP，且 OTP 绑定（快照, 步骤, 邮箱）——A 快照 / business 的 OTP 不能用于 B 快照或 risk；
+  先全部前置校验，再校验并消费 OTP，最后写记录；拒绝无需 OTP 但必须写原因。
+- go_live_status 的 approved_emails 恒按 GO_LIVE_STEPS（business → risk）排序且邮箱唯一，
+  不受目录遍历 / 文件创建顺序 / approval_id 随机后缀影响（TASK-064）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from v2.fde import store as fde_store
+
+from . import store
+from .auth import _iso, _now, append_audit
+from .models import PortalError
+from .otp import IssuedOtp, OtpError, request_otp, verify_otp
+from .snapshots import (Snapshot, SnapshotStale, ac_ids_of, current_snapshot_sha, is_sha256_hex,
+                        published_snapshot)
+
+APPROVER_ROLE = "client_approver"
+DECISIONS: tuple[str, ...] = ("approved", "rejected")
+GO_LIVE_STEPS: tuple[str, ...] = ("business", "risk")   # 串行顺序
+
+
+class ApprovalError(PortalError):
+    """审批错误：forbidden / invalid / decision_invalid / ac_not_found / approval_role_invalid /
+    wrong_step / already_rejected / already_approved / same_email / comment_required。"""
+
+
+@dataclass(frozen=True)
+class ApprovalRecord:
+    approval_id: str
+    engagement_id: str
+    kind: str                  # "ac" | "go_live"
+    subject_id: str            # ac_id 或 "go_live"
+    snapshot_sha256: str
+    step: str                  # "ac" / "business" / "risk"
+    email: str
+    role: str                  # "client_approver"
+    decision: str              # "approved" | "rejected"
+    comment: str
+    otp_verified: bool
+    created_at: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------- 存储
+
+def approvals_dir(data_dir: Path, engagement_id: str) -> Path:
+    return fde_store.engagement_dir(data_dir, engagement_id) / "portal" / "approvals"
+
+
+def _new_approval_id(ts: datetime) -> str:
+    """时间前缀 + 随机后缀：同秒内也唯一，且按 id 排序≈按时间排序。"""
+    import secrets
+    return f"apr_{ts.strftime('%Y%m%dT%H%M%S%f')}_{secrets.token_hex(4)}"
+
+
+def _save(data_dir: Path, rec: ApprovalRecord) -> None:
+    path = approvals_dir(data_dir, rec.engagement_id) / f"{rec.approval_id}.json"
+    if path.exists():  # append-only：绝不覆盖
+        raise ApprovalError("invalid", f"审批记录已存在：{rec.approval_id}")
+    store._write_json(path, rec.as_dict())
+
+
+def list_approvals(
+    data_dir: Path,
+    engagement_id: str,
+    kind: str | None = None,
+    subject_id: str | None = None,
+) -> list[ApprovalRecord]:
+    """读出该 engagement 的全部审批记录（按 created_at, approval_id 排序），可按 kind/subject 过滤。"""
+    folder = approvals_dir(data_dir, engagement_id)
+    rows: list[ApprovalRecord] = []
+    if folder.is_dir():
+        names = {f for f in ApprovalRecord.__dataclass_fields__}
+        for path in folder.glob("*.json"):
+            data = store._read_json(path)
+            if data is None:
+                continue
+            try:
+                rec = ApprovalRecord(**{k: v for k, v in data.items() if k in names})
+            except TypeError:
+                continue  # 字段缺失的坏记录跳过
+            if kind is not None and rec.kind != kind:
+                continue
+            if subject_id is not None and rec.subject_id != subject_id:
+                continue
+            rows.append(rec)
+    rows.sort(key=lambda r: (r.created_at, r.approval_id))
+    return rows
+
+
+# ---------------------------------------------------------------- 通用校验
+
+def _check_actor(actor_email: str, actor_role: str) -> str:
+    if actor_role != APPROVER_ROLE:
+        raise ApprovalError("forbidden", "只有 client_approver 可以审批")
+    email = str(actor_email or "").strip().lower()
+    if not email or "@" not in email:
+        raise ApprovalError("invalid", "actor_email 不能为空")
+    return email
+
+
+def _check_decision(decision: str) -> None:
+    if decision not in DECISIONS:
+        raise ApprovalError("decision_invalid", f"decision 必须是 {DECISIONS} 之一")
+
+
+def _check_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> Snapshot:
+    """只校验不写盘（TASK-071：以已发布版本为唯一当前客户版本）：
+    提交的 SHA 必须是 64 位小写 hex，且存在已发布版本并与其 SHA 相等，否则 SnapshotStale；
+    已发布但快照文件损坏 → SnapshotError("corrupt")（由 published_snapshot 抛出）。"""
+    if not is_sha256_hex(snapshot_sha256):
+        raise SnapshotStale()
+    snap = published_snapshot(data_dir, engagement_id)
+    if snap is None or snapshot_sha256 != snap.sha256:
+        raise SnapshotStale()
+    return snap
+
+
+def _require_current(data_dir: Path, engagement_id: str, snapshot_sha256: Any) -> Snapshot:
+    """批准前置：只校验客户提交的是当前已发布版本。**不发布、不封存、不改指针**（TASK-071）。
+    调用方须持有 store.LOCK。"""
+    return _check_current(data_dir, engagement_id, snapshot_sha256)
+
+
+def _audit(data_dir: Path, rec: ApprovalRecord, ts: datetime) -> None:
+    append_audit(
+        data_dir, action="approval_recorded", engagement_id=rec.engagement_id,
+        actor_email=rec.email, actor_role=APPROVER_ROLE,
+        object_type=rec.kind, object_id=rec.subject_id,
+        version=rec.snapshot_sha256, result=rec.decision,
+        detail={"approval_id": rec.approval_id, "step": rec.step, "otp_verified": rec.otp_verified},
+        now=ts,
+    )
+
+
+# ---------------------------------------------------------------- AC 单签
+
+def approve_ac(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    ac_id: str,
+    actor_email: str,
+    actor_role: str,
+    snapshot_sha256: str,
+    decision: str = "approved",
+    comment: str = "",
+    now: datetime | None = None,
+) -> ApprovalRecord:
+    """AC 单签（TASK-076 幂等 / 改票语义）。
+
+    幂等只看该 AC + 当前快照上**最新一条**记录：其 email 与 decision 都与本次请求相同 → 原样返回它
+    （不新增记录 / 审计）；否则（同邮箱改票、他人追加、approve→reject→approve 等）一律追加新记录，
+    历史 append-only 不改，最终状态以最新一条为准。旧快照记录不参与当前版本幂等。"""
+    ts = _now(now)
+    email = _check_actor(actor_email, actor_role)
+    _check_decision(decision)
+    with store.LOCK:
+        # TASK-071：先校验版本（缺失 / 过期先报 snapshot_stale），再按该已发布版本校验 ac_id
+        snap = _require_current(data_dir, engagement_id, snapshot_sha256)
+        if ac_id not in ac_ids_of(snap.payload):
+            raise ApprovalError("ac_not_found", f"AC 不存在于已发布版本：{ac_id}")
+        current = [r for r in list_approvals(data_dir, engagement_id, kind="ac", subject_id=ac_id)
+                   if r.snapshot_sha256 == snapshot_sha256]
+        if current and current[-1].email == email and current[-1].decision == decision:
+            return current[-1]  # 幂等：只认“当前有效决定”的同值重试，不重复写、不重复审计
+        rec = ApprovalRecord(
+            approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="ac",
+            subject_id=ac_id, snapshot_sha256=snapshot_sha256, step="ac", email=email,
+            role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
+            otp_verified=False, created_at=_iso(ts),
+        )
+        _save(data_dir, rec)
+        _audit(data_dir, rec, ts)
+    return rec
+
+
+# ---------------------------------------------------------------- Go-Live 双签
+
+def _go_live_records(data_dir: Path, engagement_id: str, snapshot_sha256: str) -> list[ApprovalRecord]:
+    return [r for r in list_approvals(data_dir, engagement_id, kind="go_live", subject_id="go_live")
+            if r.snapshot_sha256 == snapshot_sha256]
+
+
+def _first_by_step(records: list[ApprovalRecord], step: str) -> ApprovalRecord | None:
+    for r in records:
+        if r.step == step:
+            return r
+    return None
+
+
+def _check_go_live_turn(records: list[ApprovalRecord], approval_role: str, email: str) -> None:
+    """按该快照已有记录推导当前应签步骤，并校验：已拒绝 / 已双签 / 步骤不对 / 同邮箱占两步。"""
+    if any(r.decision == "rejected" for r in records):
+        raise ApprovalError("already_rejected", "该快照的 Go-Live 已被拒绝")
+    business = _first_by_step(records, "business")
+    risk = _first_by_step(records, "risk")
+    if business and risk:
+        raise ApprovalError("already_approved", "该快照的 Go-Live 已完成双签")
+    expected = "business" if business is None else "risk"
+    if approval_role != expected:
+        raise ApprovalError("wrong_step", f"当前应由 {expected} 审批")
+    if business is not None and business.email == email:
+        raise ApprovalError("same_email", "同一邮箱不能占据两个审批步骤")
+
+
+def request_go_live_otp(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    email: str,
+    snapshot_sha256: str,
+    step: str,
+    now: datetime | None = None,
+) -> IssuedOtp:
+    """为 Go-Live 批准签发邮箱 OTP（purpose=go_live），绑定（快照, 步骤, 邮箱）。
+
+    在 store.LOCK 内：快照必须是当前已发布版本（否则 SnapshotStale，不发布、不落 OTP 文件）；
+    再按该快照的 Go-Live 现状校验步骤（already_rejected / already_approved / wrong_step / same_email）；
+    全部通过才签发。
+    """
+    if step not in GO_LIVE_STEPS:
+        raise OtpError("invalid", f"step 必须是 {GO_LIVE_STEPS} 之一")
+    clean_email = str(email or "").strip().lower()
+    with store.LOCK:
+        sha = _check_current(data_dir, engagement_id, snapshot_sha256).sha256
+        _check_go_live_turn(_go_live_records(data_dir, engagement_id, sha), step, clean_email)
+        return request_otp(data_dir, engagement_id=engagement_id, email=email,
+                           snapshot_sha256=sha, step=step, now=now)
+
+
+def _approved_emails_in_step_order(records: list[ApprovalRecord]) -> list[str]:
+    """批准邮箱按 GO_LIVE_STEPS 顺序（business → risk）输出，同步骤内保持 records 原序，邮箱去重。
+
+    TASK-064：records 的排序键是 (created_at, approval_id)；同一时刻写入时只剩 approval_id 的
+    随机后缀决定先后，会让 risk 排到 business 前面。这里显式按步骤序号做稳定排序，消除不确定性。
+    未知步骤（理论上不存在）排在最后。
+    """
+    order = {step: i for i, step in enumerate(GO_LIVE_STEPS)}
+    approved = [r for r in records if r.decision == "approved"]
+    approved.sort(key=lambda r: order.get(r.step, len(GO_LIVE_STEPS)))  # sort 是稳定排序
+    emails: list[str] = []
+    for r in approved:
+        if r.email not in emails:
+            emails.append(r.email)
+    return emails
+
+
+def approve_go_live(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    actor_email: str,
+    actor_role: str,
+    approval_role: str,
+    snapshot_sha256: str,
+    decision: str = "approved",
+    comment: str = "",
+    otp_challenge_id: str = "",
+    otp_code: str = "",
+    now: datetime | None = None,
+) -> ApprovalRecord:
+    """Go-Live 串行双签的一票。前置校验全过 → （批准时）校验并消费 OTP → 写记录 + 审计。"""
+    ts = _now(now)
+    email = _check_actor(actor_email, actor_role)
+    _check_decision(decision)
+    if approval_role not in GO_LIVE_STEPS:
+        raise ApprovalError("approval_role_invalid", f"approval_role 必须是 {GO_LIVE_STEPS} 之一")
+    if decision == "rejected" and not str(comment or "").strip():
+        raise ApprovalError("comment_required", "拒绝必须填写原因")
+
+    with store.LOCK:
+        _require_current(data_dir, engagement_id, snapshot_sha256)
+        records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
+        _check_go_live_turn(records, approval_role, email)
+
+        otp_verified = False
+        if decision == "approved":
+            if not otp_challenge_id or not otp_code:
+                raise OtpError("invalid", "批准 Go-Live 必须提供邮箱验证码")
+            # 失败抛 OtpError，不写批准记录；OTP 必须绑定同一快照 + 同一步骤 + 同一邮箱
+            verify_otp(data_dir, challenge_id=otp_challenge_id, code=otp_code,
+                       engagement_id=engagement_id, email=email,
+                       snapshot_sha256=snapshot_sha256, step=approval_role, now=ts)
+            otp_verified = True
+
+        rec = ApprovalRecord(
+            approval_id=_new_approval_id(ts), engagement_id=engagement_id, kind="go_live",
+            subject_id="go_live", snapshot_sha256=snapshot_sha256, step=approval_role,
+            email=email, role=APPROVER_ROLE, decision=decision, comment=str(comment or ""),
+            otp_verified=otp_verified, created_at=_iso(ts),
+        )
+        _save(data_dir, rec)
+        _audit(data_dir, rec, ts)
+    return rec
+
+
+def go_live_status(
+    data_dir: Path,
+    *,
+    engagement_id: str,
+    snapshot_sha256: str,
+    current_sha256: str | None = None,
+) -> dict:
+    """由审批记录推导 Go-Live 状态（不持久化）。current_sha256 缺省时取已发布版本 SHA（无发布 → ""）。"""
+    if current_sha256 is None:
+        current_sha256 = current_snapshot_sha(data_dir, engagement_id)
+    records = _go_live_records(data_dir, engagement_id, snapshot_sha256)
+    business = _first_by_step(records, "business")
+    risk = _first_by_step(records, "risk")
+    is_current = snapshot_sha256 == current_sha256
+
+    if not is_current:
+        state = "outdated"
+    elif any(r.decision == "rejected" for r in records):
+        state = "rejected"
+    elif business is None:
+        state = "pending_business"
+    elif risk is None:
+        state = "pending_risk"
+    elif business.decision == risk.decision == "approved" and business.email != risk.email:
+        state = "approved"
+    else:  # 理论上不可达（写入侧已拦截），保守视为未完成
+        state = "pending_risk"
+
+    return {
+        "snapshot_sha256": snapshot_sha256,
+        "current": is_current,
+        "state": state,
+        "business": business.as_dict() if business else None,
+        "risk": risk.as_dict() if risk else None,
+        # TASK-064：按步骤顺序 business → risk，邮箱唯一（不受文件/目录顺序影响）
+        "approved_emails": _approved_emails_in_step_order(records),
+    }
+
+
+__all__ = [
+    "APPROVER_ROLE",
+    "DECISIONS",
+    "GO_LIVE_STEPS",
+    "ApprovalError",
+    "ApprovalRecord",
+    "SnapshotStale",
+    "OtpError",
+    "approvals_dir",
+    "list_approvals",
+    "approve_ac",
+    "request_go_live_otp",
+    "approve_go_live",
+    "go_live_status",
+]

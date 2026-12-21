@@ -1,0 +1,32 @@
+[build-system]
+# 显式声明构建后端：干净 venv 里 `pip install -e .` 才不会退化到 legacy 行为
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentwork-v2"
+version = "0.1.0"
+description = "dispatch（点将台）⇄ run（M1）的翻译层"
+requires-python = ">=3.12"
+# 依赖三个库：契约用 jsonschema 校验；tzdata 让 Windows 上的 zoneinfo 可用
+# （本机 venv 无 tzdata 时 rules 的时区校验会随调用方 PATH 漂移 —— 2026-11-04 实测踩过）；
+# lark-oapi 是飞书长连接 SDK（2026-11-06 T11b-2 引入）——
+# **版本以 uv.lock 为准**（验收先 `uv sync --locked`），不在注释里写死本机版本；
+# **只有 v2/touch/ws.py 用它**，其余模块仍零第三方依赖。
+dependencies = ["jsonschema>=4.20", "tzdata>=2024.1", "lark-oapi>=1.7.5"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+# Cursor CLI 在 Windows 无 TTY 下会卡住；pywinpty 只在本机启用。
+pty = ["pywinpty>=3.1.2; sys_platform == 'win32'"]
+
+[tool.setuptools.packages.find]
+# 只把 v2 当包；vendor/ 与 tests/ 不是包（否则 setuptools 扁平布局发现多个顶层
+# 包会直接拒绝构建 —— 2026-11-06 在备用机包的一次性验收里实测踩到）
+include = ["v2*"]
+exclude = ["tests*", "vendor*"]
+
+[tool.pytest.ini_options]
+# 让 `pytest tests/conformance -q` 在仓根直接跑，不需要 pip install -e .
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,143 @@
+{
+  "$comment": "succeeded 状态样例：正常收束，termination.reason=completed，error.code=none",
+  "spec": {
+    "version": "0.5.0",
+    "clock": "wall",
+    "framework": "langgraph"
+  },
+  "run": {
+    "run_id": "run_succeeded_006",
+    "status": "succeeded",
+    "clock": "wall",
+    "idempotency_key": "idem-run-succeeded-006",
+    "policy": {
+      "capability_tier": "read",
+      "max_attempts": 3,
+      "retry_profile": {
+        "name": "full",
+        "max_attempts": 3,
+        "backoff_ms": 1000,
+        "retryable_tools": [
+          "search",
+          "read_file",
+          "write_file"
+        ]
+      }
+    },
+    "budget": {
+      "max_steps": 10,
+      "max_tool_calls": 30,
+      "max_tokens": 50000,
+      "max_cost_usd": 2500000,
+      "currency": "USD",
+      "price_snapshot_id": "price-2026-11-01",
+      "used_steps": 7,
+      "used_tool_calls": 22,
+      "used_tokens": 43000,
+      "used_cost_usd": 1250000
+    },
+    "termination": {
+      "reason": "completed",
+      "detail": "全部 step 完成"
+    },
+    "error": null,
+    "side_effect_unknown": false,
+    "audit": [],
+    "tools": [
+      {
+        "tool": "search",
+        "tier": "read",
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+          },
+        "args_schema": {
+          "type": "object"
+        },
+        "side_effect": "none",
+        "dedupe_key_template": "run/{run_id}/step/{step_id}/search",
+        "result_budget_bytes": 8192
+      }
+    ],
+    "reservations": []
+  },
+  "step": [
+    {
+      "step_id": "step_2",
+      "attempt": 1,
+      "side_effect": "none",
+      "dedupe_scope": "run_succeeded_006/step_2/search",
+      "effective_tier": "read",
+      "approval": {
+        "required": false,
+        "status": "approved",
+        "by": "system"
+      },
+      "args": {
+        "query": "最终核对",
+        "top_k": 3
+      },
+      "granted": {
+        "deadline_at_ms": 1793594400000,
+        "deadline_ms": 8000,
+        "clock": "wall",
+        "scope": "run_succeeded_006/step_2/search"
+      },
+      "grant_request": {
+        "run_id": "run_succeeded_006",
+        "step_id": "step_2",
+        "attempt": 1,
+        "dedupe_scope": "run_succeeded_006/step_2/search",
+        "tool": "search",
+        "args": {
+          "query": "最终核对",
+          "top_k": 3
+        }
+      }
+    }
+  ],
+  "x-status-transitions": {
+    "created": [
+      "cancelled",
+      "running",
+      "waiting_approval"
+    ],
+    "running": [
+      "cancelled",
+      "degraded",
+      "failed",
+      "outcome_unknown",
+      "paused",
+      "succeeded",
+      "waiting_approval"
+    ],
+    "waiting_approval": [
+      "cancelled",
+      "failed",
+      "running"
+    ],
+    "paused": [
+      "cancelled",
+      "failed",
+      "running"
+    ],
+    "degraded": [
+      "cancelled",
+      "failed",
+      "outcome_unknown",
+      "running",
+      "succeeded",
+      "waiting_approval"
+    ],
+    "succeeded": [],
+    "failed": [],
+    "cancelled": [],
+    "outcome_unknown": [
+      "cancelled",
+      "failed",
+      "succeeded"
+    ]
+  }
+}

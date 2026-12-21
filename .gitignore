@@ -1,0 +1,71 @@
+# ───────────────────────────────────────────────────────────────
+# 纪律：**先全排除，再白名单**。
+# 目的只有一个 —— 任何没被显式点名的文件都进不了仓，凭据/k 没有"忘了 ignore"的机会。
+# 新增一类要入库的文件时：往下面白名单加一行，**不要**改成黑名单。
+# ───────────────────────────────────────────────────────────────
+*
+
+# 目录要能进（否则 git 不往里看）
+!*/
+
+# ── 白名单（只放这些进仓）──────────────────────────────────────
+!.gitignore
+!.gitattributes
+!.gitmodules
+!AGENTS.md
+!CLAUDE.md
+!README.md
+!pyproject.toml
+!uv.lock
+# copier 模板配置（T10a 可装配包：`copier copy <本仓> <目标>`）
+!copier.yml
+
+# 冻结契约（只读真源 + 指纹）
+!vendor/**
+
+# 代码
+!scripts/**
+!v2/**
+!tests/**
+!docs/**
+# FDE Workspace（React/Vite；node_modules/dist 由 fde-ui/.gitignore 排除）
+!fde-ui/**
+# Client Portal（独立前端；node_modules/dist 由 fde-portal/.gitignore 排除）
+!fde-portal/**
+# Tauri 本地控制台壳（T16b；源码入库，构建产物/依赖不入库——见下方硬排除）
+!console/**
+
+# 手脑交接单据（没落库 = 没发生）
+!.handoff/**
+
+# ── 白名单之后仍要「硬排除」的 ────────────────────────────────
+# 坑：`!tests/**` 这类白名单会把 tests/ 下的 `__pycache__/*.pyc` 一起放进来。
+# git 的规则是「最后匹配的那条赢」⇒ 硬排除必须写在白名单**之后**。
+# （2026-11-04 T0 实测：不写这几条，git add -A 会把 6 个 .pyc 暂存进来。）
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.venv/
+var/
+*.log
+console/**/node_modules/
+console/**/target/
+
+# ── 说明 ─────────────────────────────────────────────────────
+# .venv/ __pycache__/ .pytest_cache/ var/ 日志 等运行产物一律不入库。
+# 凭据类（*.credentials.yaml / .env*）同样不入库 —— 靠白名单（默认全排除）保证，不靠黑名单逐条列。
+
+# 代码图谱索引（DSH code_atlas 派生数据，不该入库也不该被凭据扫描）
+.dsh-code-atlas/
+
+# ── 白名单补遗（必须放最后：git 规则「最后匹配的赢」）──────────
+# 运维脚本：AI 简报（只入脚本，不入存档/日志/锁/原始抓取）
+!var/ai-briefs/
+!var/ai-briefs/brief.py
+!var/ai-briefs/loop.ps1
+!var/ai-briefs/loop.cmd
+!var/ai-briefs/run_brief.cmd
+.bandi/context/
+.bandi/memory/
